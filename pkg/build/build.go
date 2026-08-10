@@ -89,13 +89,16 @@ func Build(ctx context.Context, opts Options) (*Result, error) {
 	buildOpts := opts
 	buildOpts.Pull = false
 	images := make([]v1.Image, len(platforms))
-	g, buildCtx := errgroup.WithContext(ctx)
+	buildCtx, cancelBuild := context.WithCancel(ctx)
+	defer cancelBuild()
+	var g errgroup.Group
 	for i, p := range platforms {
 		i, p := i, p
 		g.Go(func() error {
 			progress("build %s", p.String())
 			img, err := buildPlatform(buildCtx, st, ctxDir, cf, buildOpts, p, matcher, true)
 			if err != nil {
+				cancelBuild()
 				return err
 			}
 			images[i] = img

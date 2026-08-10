@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -16,9 +17,13 @@ import (
 	"testing"
 
 	"github.com/google/go-containerregistry/pkg/name"
+	"github.com/google/go-containerregistry/pkg/registry"
 	"github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/empty"
 	"github.com/google/go-containerregistry/pkg/v1/layout"
+	"github.com/google/go-containerregistry/pkg/v1/mutate"
+	"github.com/google/go-containerregistry/pkg/v1/remote"
+	"github.com/google/go-containerregistry/pkg/v1/static"
 	"github.com/google/go-containerregistry/pkg/v1/types"
 	"github.com/google/go-containerregistry/pkg/v1/validate"
 	"github.com/podplane/ocimage/pkg/store"
@@ -360,6 +365,67 @@ func TestBuildUsesLocalStoreBase(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := Build(context.Background(), Options{ContextDir: ctxDir, Tags: []string{"ghcr.io/octocat/app:v1"}, StoreRoot: storeRoot}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestBuildStoresMultiPlatformImageFromRemoteDigest verifies remote base data
+// remains readable after the concurrent platform build group completes.
+func TestBuildStoresMultiPlatformImageFromRemoteDigest(t *testing.T) {
+	ctx := context.Background()
+	server := httptest.NewServer(registry.New())
+	t.Cleanup(server.Close)
+	baseTag, err := name.NewTag(strings.TrimPrefix(server.URL, "http://")+"/base/runtime:v1", name.Insecure)
+	if err != nil {
+		t.Fatal(err)
+	}
+	platforms := []v1.Platform{
+		{OS: "linux", Architecture: "amd64"},
+		{OS: "linux", Architecture: "arm64"},
+	}
+	adds := make([]mutate.IndexAddendum, 0, len(platforms))
+	for _, platform := range platforms {
+		cfg, err := empty.Image.ConfigFile()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.OS = platform.OS
+		cfg.Architecture = platform.Architecture
+		img, err := mutate.ConfigFile(empty.Image, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		img, err = mutate.AppendLayers(img, static.NewLayer([]byte(platform.Architecture), types.OCIUncompressedLayer))
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := platform
+		adds = append(adds, mutate.IndexAddendum{Add: img, Descriptor: v1.Descriptor{Platform: &p}})
+	}
+	baseIndex := mutate.IndexMediaType(mutate.AppendManifests(empty.Index, adds...), types.OCIImageIndex)
+	if err := remote.WriteIndex(baseTag, baseIndex, remote.WithContext(ctx)); err != nil {
+		t.Fatal(err)
+	}
+	digest, err := baseIndex.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	work := t.TempDir()
+	ctxDir := filepath.Join(work, "ctx")
+	if err := os.MkdirAll(ctxDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	baseRef := baseTag.Context().Digest(digest.String())
+	if err := os.WriteFile(filepath.Join(ctxDir, "Containerfile"), []byte("FROM "+baseRef.Name()+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Build(ctx, Options{
+		ContextDir: ctxDir,
+		Tags:       []string{"apps/api:v1"},
+		Platforms:  []string{"linux/amd64", "linux/arm64"},
+		StoreRoot:  filepath.Join(work, "store"),
+	}); err != nil {
 		t.Fatal(err)
 	}
 }
