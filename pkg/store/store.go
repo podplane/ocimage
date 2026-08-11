@@ -141,6 +141,27 @@ func (s Store) PutIndex(_ context.Context, ref name.Tag, idx v1.ImageIndex) erro
 	return appendDescriptor(lp, *desc)
 }
 
+// Pull imports an image or complete image index from its remote registry reference.
+func (s Store) Pull(ctx context.Context, ref name.Tag, opts ...remote.Option) error {
+	remoteOpts := append([]remote.Option{remote.WithAuthFromKeychain(authn.DefaultKeychain)}, opts...)
+	desc, err := remote.Get(ref, append(remoteOpts, remote.WithContext(ctx))...)
+	if err != nil {
+		return fmt.Errorf("pull %s: %w", ref.Name(), err)
+	}
+	if desc.MediaType.IsIndex() {
+		idx, err := desc.ImageIndex()
+		if err != nil {
+			return err
+		}
+		return s.PutIndex(ctx, ref, idx)
+	}
+	img, err := desc.Image()
+	if err != nil {
+		return err
+	}
+	return s.PutImage(ctx, ref, img)
+}
+
 // Push pushes a stored image or index to its remote registry reference.
 func (s Store) Push(ctx context.Context, src name.Tag, opts ...PushOptions) error {
 	dst := src

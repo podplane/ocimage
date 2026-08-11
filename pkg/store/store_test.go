@@ -19,6 +19,7 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/empty"
 	"github.com/google/go-containerregistry/pkg/v1/layout"
+	"github.com/google/go-containerregistry/pkg/v1/mutate"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/google/go-containerregistry/pkg/v1/tarball"
 )
@@ -144,6 +145,39 @@ func TestLoadDockerArchivesImportsPlatformIndex(t *testing.T) {
 	}
 	if _, err := st.Image(context.Background(), dst, v1.Platform{OS: "linux", Architecture: "arm64"}); err != nil {
 		t.Fatalf("load arm64 image from imported index: %v", err)
+	}
+}
+
+// TestPullImportsImagesAndIndexes verifies complete remote references enter the local store.
+func TestPullImportsImagesAndIndexes(t *testing.T) {
+	ctx := context.Background()
+	server := httptest.NewServer(registry.New())
+	t.Cleanup(server.Close)
+	st := Store{Root: t.TempDir()}
+	imageRef := registryTag(t, server.URL, "apps/image:v1")
+	if err := remote.Write(imageRef, empty.Image, remote.WithContext(ctx)); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Pull(ctx, imageRef); err != nil {
+		t.Fatal(err)
+	}
+	if descriptor, err := st.Descriptor(ctx, imageRef); err != nil || descriptor.MediaType.IsIndex() {
+		t.Fatalf("image descriptor = %#v, %v", descriptor, err)
+	}
+	indexRef := registryTag(t, server.URL, "apps/index:v1")
+	platform := v1.Platform{OS: "linux", Architecture: "amd64"}
+	idx := mutate.AppendManifests(empty.Index, mutate.IndexAddendum{Add: empty.Image, Descriptor: v1.Descriptor{Platform: &platform}})
+	if err := remote.WriteIndex(indexRef, idx, remote.WithContext(ctx)); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Pull(ctx, indexRef); err != nil {
+		t.Fatal(err)
+	}
+	if descriptor, err := st.Descriptor(ctx, indexRef); err != nil || !descriptor.MediaType.IsIndex() {
+		t.Fatalf("index descriptor = %#v, %v", descriptor, err)
+	}
+	if _, err := st.Image(ctx, indexRef, platform); err != nil {
+		t.Fatalf("load pulled platform: %v", err)
 	}
 }
 
