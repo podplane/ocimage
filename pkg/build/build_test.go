@@ -369,6 +369,32 @@ func TestBuildUsesLocalStoreBase(t *testing.T) {
 	}
 }
 
+// TestBuildMultiPlatformDockerignore verifies concurrent platform builds do not share an ignore matcher.
+func TestBuildMultiPlatformDockerignore(t *testing.T) {
+	work := t.TempDir()
+	ctxDir := filepath.Join(work, "ctx")
+	if err := os.MkdirAll(ctxDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ctxDir, "app"), []byte("app"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ctxDir, ".dockerignore"), []byte("ignored\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ctxDir, "Containerfile"), []byte("FROM scratch\nCOPY app /app\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Build(context.Background(), Options{
+		ContextDir: ctxDir,
+		Tags:       []string{"apps/api:v1"},
+		Platforms:  []string{"linux/amd64", "linux/arm64"},
+		StoreRoot:  filepath.Join(work, "store"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // TestBuildStoresMultiPlatformImageFromRemoteDigest verifies remote base data
 // remains readable after the concurrent platform build group completes.
 func TestBuildStoresMultiPlatformImageFromRemoteDigest(t *testing.T) {
@@ -462,12 +488,41 @@ func TestBuildSBOMStoresReferrer(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(ctxDir, "Containerfile"), []byte("FROM scratch\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(binDir, "syft"), []byte("#!/bin/sh\nprintf '{\"spdxVersion\":\"SPDX-2.3\"}'\n"), 0o755); err != nil {
+	syftArgs := filepath.Join(work, "syft-args")
+	syftIndex := filepath.Join(work, "syft-index")
+	if err := os.WriteFile(filepath.Join(binDir, "syft"), []byte("#!/bin/sh\nprintf '%s\\n' \"$@\" >\"$SYFT_ARGS\"\nsource=${1#oci-dir:}\nread -r index <\"$source/index.json\"\nprintf '%s' \"$index\" >\"$SYFT_INDEX\"\nprintf '{\"spdxVersion\":\"SPDX-2.3\"}'\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", binDir)
-	if _, err := Build(context.Background(), Options{ContextDir: ctxDir, Tags: []string{"ghcr.io/octocat/app:v1"}, StoreRoot: storeRoot, SBOM: true}); err != nil {
+	t.Setenv("SYFT_ARGS", syftArgs)
+	t.Setenv("SYFT_INDEX", syftIndex)
+	if _, err := Build(context.Background(), Options{
+		ContextDir: ctxDir,
+		Tags:       []string{"ghcr.io/octocat/app:v1"},
+		Platforms:  []string{"linux/amd64", "linux/arm64"},
+		StoreRoot:  storeRoot,
+		SBOM:       true,
+	}); err != nil {
 		t.Fatal(err)
+	}
+	args, err := os.ReadFile(syftArgs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantPrefix := "oci-dir:" + filepath.Join(storeRoot, "ghcr.io", "octocat", ".app-sbom-")
+	if lines := strings.Split(string(args), "\n"); len(lines) != 4 || !strings.HasPrefix(lines[0], wantPrefix) || lines[1] != "-o" || lines[2] != "spdx-json" {
+		t.Fatalf("unexpected syft args: %q", args)
+	}
+	indexData, err := os.ReadFile(syftIndex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var syftLayout v1.IndexManifest
+	if err := json.Unmarshal(indexData, &syftLayout); err != nil {
+		t.Fatal(err)
+	}
+	if len(syftLayout.Manifests) != 1 || !syftLayout.Manifests[0].MediaType.IsImage() {
+		t.Fatalf("syft layout manifests = %#v, want one selected platform image", syftLayout.Manifests)
 	}
 	lp, err := layout.FromPath(filepath.Join(storeRoot, "ghcr.io", "octocat", "app"))
 	if err != nil {
@@ -481,8 +536,8 @@ func TestBuildSBOMStoresReferrer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(m.Manifests) != 2 {
-		t.Fatalf("manifest count = %d, want image and SBOM artifact", len(m.Manifests))
+	if len(m.Manifests) != 3 {
+		t.Fatalf("manifest count = %d, want image index and two SBOM artifacts", len(m.Manifests))
 	}
 	var subject v1.Descriptor
 	for _, desc := range m.Manifests {
@@ -490,10 +545,12 @@ func TestBuildSBOMStoresReferrer(t *testing.T) {
 			subject = desc
 		}
 	}
+	artifacts := 0
 	for _, desc := range m.Manifests {
 		if desc.Annotations[store.RefNameAnnotation] != "" {
 			continue
 		}
+		artifacts++
 		if desc.ArtifactType != "application/spdx+json" {
 			t.Fatalf("artifact type = %q, want application/spdx+json", desc.ArtifactType)
 		}
@@ -511,9 +568,10 @@ func TestBuildSBOMStoresReferrer(t *testing.T) {
 		if manifest.Layers[0].MediaType != types.MediaType("application/spdx+json") {
 			t.Fatalf("layer media type = %s", manifest.Layers[0].MediaType)
 		}
-		return
 	}
-	t.Fatal("SBOM artifact not found")
+	if artifacts != 2 {
+		t.Fatalf("SBOM artifacts = %d, want 2", artifacts)
+	}
 }
 
 // TestBuildScratchSupportsNonrootChown verifies scratch images support the default nonroot identity by name.

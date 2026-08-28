@@ -322,6 +322,7 @@ Behavior:
 - can build offline when referenced base images are already present in the ocimage store
 - uses locally stored base images by default and uses `--pull` to force a registry pull
 - supports `--sbom=true` by invoking the `syft` binary from `PATH`, generating SPDX JSON, and storing it as an OCI subject referrer artifact
+- generates one SBOM referrer per platform for multi-platform images
 - pushes stored SBOM referrers when pushing the subject image
 
 Examples:

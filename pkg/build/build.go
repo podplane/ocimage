@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -78,6 +79,14 @@ func Build(ctx context.Context, opts Options) (*Result, error) {
 	if err != nil {
 		return nil, err
 	}
+	matchers := make([]*patternmatcher.PatternMatcher, len(platforms))
+	matchers[0] = matcher
+	for i := 1; i < len(matchers); i++ {
+		matchers[i], err = dockerignoreMatcher(ctxDir, file)
+		if err != nil {
+			return nil, err
+		}
+	}
 	tags, err := parseTags(opts.Tags)
 	if err != nil {
 		return nil, err
@@ -96,7 +105,7 @@ func Build(ctx context.Context, opts Options) (*Result, error) {
 		i, p := i, p
 		g.Go(func() error {
 			progress("build %s", p.String())
-			img, err := buildPlatform(buildCtx, st, ctxDir, cf, buildOpts, p, matcher, true)
+			img, err := buildPlatform(buildCtx, st, ctxDir, cf, buildOpts, p, matchers[i], true)
 			if err != nil {
 				cancelBuild()
 				return err
@@ -416,27 +425,113 @@ func attachSBOM(ctx context.Context, st store.Store, tag name.Tag) error {
 	if _, err := exec.LookPath("syft"); err != nil {
 		return fmt.Errorf("--sbom requires syft on PATH; install syft or use --sbom=false")
 	}
-	repo := st.RepoPath(tag)
-	cmd := exec.CommandContext(ctx, "syft", "oci-dir:"+repo+":"+tag.TagStr(), "-o", "spdx-json")
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	out, err := cmd.Output()
-	if err != nil {
-		msg := strings.TrimSpace(stderr.String())
-		if msg == "" {
-			msg = err.Error()
-		}
-		return fmt.Errorf("syft failed to generate SBOM for %s: %s", tag.Name(), msg)
-	}
 	subject, err := st.Descriptor(ctx, tag)
 	if err != nil {
 		return err
 	}
-	artifact, err := sbomArtifact(out)
+	repo := st.RepoPath(tag)
+	scans, err := sbomDescriptors(repo, subject)
 	if err != nil {
 		return err
 	}
-	return st.PutArtifact(ctx, tag, subject, artifact, "sbom.spdx.json")
+	for _, scan := range scans {
+		layout, cleanup, err := selectedLayout(repo, scan)
+		if err != nil {
+			return err
+		}
+		cmd := exec.CommandContext(ctx, "syft", "oci-dir:"+layout, "-o", "spdx-json")
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		out, err := cmd.Output()
+		cleanup()
+		if err != nil {
+			msg := strings.TrimSpace(stderr.String())
+			if msg == "" {
+				msg = err.Error()
+			}
+			return fmt.Errorf("syft failed to generate SBOM for %s: %s", tag.Name(), msg)
+		}
+		artifact, err := sbomArtifact(out)
+		if err != nil {
+			return err
+		}
+		title := "sbom.spdx.json"
+		if len(scans) > 1 && scan.Platform != nil {
+			title = fmt.Sprintf("sbom-%s-%s.spdx.json", scan.Platform.OS, scan.Platform.Architecture)
+		}
+		if err := st.PutArtifact(ctx, tag, subject, artifact, title); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// sbomDescriptors returns the platform images Syft should scan for subject.
+func sbomDescriptors(repo string, subject v1.Descriptor) ([]v1.Descriptor, error) {
+	if !subject.MediaType.IsIndex() {
+		return []v1.Descriptor{subject}, nil
+	}
+	data, err := os.ReadFile(filepath.Join(repo, "blobs", subject.Digest.Algorithm, subject.Digest.Hex))
+	if err != nil {
+		return nil, err
+	}
+	var index v1.IndexManifest
+	if err := json.Unmarshal(data, &index); err != nil {
+		return nil, err
+	}
+	return index.Manifests, nil
+}
+
+// selectedLayout creates a temporary OCI layout rooted at subject and hard-links its blob store.
+func selectedLayout(repo string, subject v1.Descriptor) (string, func(), error) {
+	dir, err := os.MkdirTemp(filepath.Dir(repo), "."+filepath.Base(repo)+"-sbom-")
+	if err != nil {
+		return "", nil, err
+	}
+	cleanup := func() { _ = os.RemoveAll(dir) }
+	fail := func(err error) (string, func(), error) {
+		cleanup()
+		return "", nil, err
+	}
+	for _, name := range []string{"oci-layout", "index.json"} {
+		data, err := os.ReadFile(filepath.Join(repo, name))
+		if err != nil {
+			return fail(err)
+		}
+		if name == "index.json" {
+			var index v1.IndexManifest
+			if err := json.Unmarshal(data, &index); err != nil {
+				return fail(err)
+			}
+			index.Manifests = []v1.Descriptor{subject}
+			data, err = json.Marshal(index)
+			if err != nil {
+				return fail(err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(dir, name), data, 0o644); err != nil {
+			return fail(err)
+		}
+	}
+	srcBlobs := filepath.Join(repo, "blobs")
+	err = filepath.WalkDir(srcBlobs, func(path string, entry os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(srcBlobs, path)
+		if err != nil {
+			return err
+		}
+		dst := filepath.Join(dir, "blobs", rel)
+		if entry.IsDir() {
+			return os.MkdirAll(dst, 0o755)
+		}
+		return os.Link(path, dst)
+	})
+	if err != nil {
+		return fail(err)
+	}
+	return dir, cleanup, nil
 }
 
 // sbomArtifact returns an OCI artifact image containing an SPDX JSON SBOM.

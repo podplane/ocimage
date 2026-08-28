@@ -398,7 +398,11 @@ func appendDescriptor(lp layout.Path, desc v1.Descriptor) error {
 	if err != nil {
 		return err
 	}
-	idx.Manifests = withoutTag(idx.Manifests, desc.Annotations[RefNameAnnotation])
+	if tag := desc.Annotations[RefNameAnnotation]; tag != "" {
+		idx.Manifests = withoutTag(idx.Manifests, tag)
+	} else {
+		idx.Manifests = withoutDigest(idx.Manifests, desc.Digest)
+	}
 	idx.Manifests = append(idx.Manifests, desc)
 	return writeIndexJSON(lp, idx)
 }
@@ -408,6 +412,17 @@ func withoutTag(in []v1.Descriptor, tag string) []v1.Descriptor {
 	out := in[:0]
 	for _, desc := range in {
 		if desc.Annotations[RefNameAnnotation] != tag {
+			out = append(out, desc)
+		}
+	}
+	return out
+}
+
+// withoutDigest removes descriptors with the provided digest.
+func withoutDigest(in []v1.Descriptor, digest v1.Hash) []v1.Descriptor {
+	out := in[:0]
+	for _, desc := range in {
+		if desc.Digest != digest {
 			out = append(out, desc)
 		}
 	}
