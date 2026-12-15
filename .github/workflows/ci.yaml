@@ -28,7 +28,7 @@ jobs:
           go-version-file: go.mod
 
       - name: Set up golangci-lint
-        uses: golangci/golangci-lint-action@v8.0.0
+        uses: golangci/golangci-lint-action@v9.3.0
         with:
           install-mode: binary
           skip-cache: true
