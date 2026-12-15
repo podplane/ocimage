@@ -35,10 +35,10 @@ jobs:
           skip-cache: true
 
       - name: Install Syft
-        uses: anchore/sbom-action/download-syft@v0.21.0
+        uses: anchore/sbom-action/download-syft@v0.24.4
 
       - name: Install cosign
-        uses: sigstore/cosign-installer@v4.0.0
+        uses: sigstore/cosign-installer@v4.1.4
 
       - name: Generate Homebrew tap token
         id: homebrew-token
