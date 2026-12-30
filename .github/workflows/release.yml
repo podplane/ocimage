@@ -42,7 +42,7 @@ jobs:
 
       - name: Generate Homebrew tap token
         id: homebrew-token
-        uses: actions/create-github-app-token@v1.12.0
+        uses: actions/create-github-app-token@v3.4.0
         with:
           app-id: 3948556
           private-key: ${{ secrets.HOMEBREW_TAP_APP_PRIVATE_KEY }}
